@@ -66,7 +66,7 @@ function canvasPickerTool(_session: ExtensionSessionServices) {
 }
 
 export default {
-	name: "thinkrail-canvas-picker",
+	name: "thinkrail-ext-canvas-picker",
 	title: "Canvas Picker",
 	description:
 		"Multi-viewport preview canvas for localhost dev servers with a token-aware DOM picker.",

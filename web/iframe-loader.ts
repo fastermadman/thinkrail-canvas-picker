@@ -22,6 +22,14 @@ export type IframeMessageHandler = (data: PickedElementData) => void;
 export type IframeReadyHandler = (viewportName: string) => void;
 export type IframeErrorHandler = (error: string) => void;
 
+/**
+ * Picker script injected into preview iframes.
+ * - Reads :root custom properties fresh on each pick (no stale snapshot)
+ * - Uses kebab-case for getPropertyValue (required by CSSStyleDeclaration)
+ * - Stores results with camelCase keys for consistency with TypeScript types
+ * - Avoids global window pollution
+ */
+// Using a regular string with escaped newlines to avoid nested template literal issues in TypeScript
 const PICKER_SCRIPT = `
 (() => {
 	"use strict";
@@ -29,14 +37,6 @@ const PICKER_SCRIPT = `
 	let isActive = false;
 	let highlightEl = null;
 	let hoveredEl = null;
-	const rootStyles = getComputedStyle(document.documentElement);
-	const rootVars = {};
-	for (let i = 0; i < rootStyles.length; i++) {
-		const prop = rootStyles[i];
-		if (prop.startsWith("--")) {
-			rootVars[prop] = rootStyles.getPropertyValue(prop).trim();
-		}
-	}
 
 	const MSG_TYPES = {
 		ACTIVATE: "cvp:activate",
@@ -89,15 +89,28 @@ const PICKER_SCRIPT = `
 		return text.length > 80 ? text.slice(0, 77) + "…" : text;
 	}
 
+	function getRootVars() {
+		const rootStyles = getComputedStyle(document.documentElement);
+		const vars = {};
+		for (let i = 0; i < rootStyles.length; i++) {
+			const prop = rootStyles[i];
+			if (prop.startsWith("--")) {
+				vars[prop] = rootStyles.getPropertyValue(prop).trim();
+			}
+		}
+		return vars;
+	}
+
 	function getComputedStylesOfInterest(el) {
 		const style = getComputedStyle(el);
+		// Use kebab-case for getPropertyValue (required by CSSStyleDeclaration)
 		const props = [
-			"fontSize",
-			"lineHeight",
+			"font-size",
+			"line-height",
 			"color",
-			"backgroundColor",
-			"marginTop",
-			"marginBottom",
+			"background-color",
+			"margin-top",
+			"margin-bottom",
 			"padding",
 			"gap",
 		];
@@ -105,7 +118,9 @@ const PICKER_SCRIPT = `
 		for (const prop of props) {
 			const value = style.getPropertyValue(prop);
 			if (value && value !== "0px" && value !== "normal" && value !== "rgba(0, 0, 0, 0)") {
-				result[prop] = value;
+				// Store with camelCase key for consistency with TypeScript types
+				const camelKey = prop.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+				result[camelKey] = value;
 			}
 		}
 		return result;
@@ -113,9 +128,11 @@ const PICKER_SCRIPT = `
 
 	function matchTokens(styles) {
 		const tokens = {};
+		const rootVars = getRootVars(); // Fresh read each time
 		for (const [prop, value] of Object.entries(styles)) {
 			for (const [varName, varValue] of Object.entries(rootVars)) {
-				if (varValue === value || value.includes(varValue)) {
+				// Exact match only to avoid false positives on generic values (0px, 16px, inherit, etc.)
+				if (varValue === value) {
 					tokens[prop] = varName;
 					break;
 				}
@@ -145,8 +162,10 @@ const PICKER_SCRIPT = `
 	function updateHighlight(el) {
 		if (!highlightEl) highlightEl = createHighlight();
 		const rect = el.getBoundingClientRect();
-		highlightEl.style.left = rect.left + window.scrollX + "px";
-		highlightEl.style.top = rect.top + window.scrollY + "px";
+		// position: fixed is viewport-relative; getBoundingClientRect() is also viewport-relative.
+		// Do NOT add scrollX/scrollY — that would cause drift when page scrolls.
+		highlightEl.style.left = rect.left + "px";
+		highlightEl.style.top = rect.top + "px";
 		highlightEl.style.width = rect.width + "px";
 		highlightEl.style.height = rect.height + "px";
 		highlightEl.style.display = "block";
@@ -179,21 +198,25 @@ const PICKER_SCRIPT = `
 		const styles = getComputedStylesOfInterest(el);
 		const tokens = matchTokens(styles);
 
+		// Pass viewportName via payload instead of global window.cvpViewportName
 		sendToParent(MSG_TYPES.PICK, {
 			selector,
 			textSnippet,
 			styles,
 			tokens,
-			viewport: window.cvpViewportName || "unknown",
+			viewport: viewportName,
 		});
 
 		deactivate();
 	}
 
-	function activate(viewportName) {
+	// viewportName captured from activate() call
+	let viewportName = "unknown";
+
+	function activate(name) {
 		if (isActive) return;
 		isActive = true;
-		window.cvpViewportName = viewportName;
+		viewportName = name;
 		document.addEventListener("mousemove", onMouseMove, true);
 		document.addEventListener("click", onClick, true);
 		document.body.style.cursor = "crosshair";
@@ -237,6 +260,7 @@ export class IframeManager {
 	private viewports: ViewportConfig[] = [];
 	private container: HTMLElement | null = null;
 	private isPickerActive = false;
+	private expectedOrigin: string = "";
 
 	constructor() {
 		this.setupGlobalMessageListener();
@@ -244,15 +268,22 @@ export class IframeManager {
 
 	private setupGlobalMessageListener() {
 		this.globalMessageHandler = (event: MessageEvent) => {
-			if (!event.data || event.data.source !== "cvp-picker") return;
-			const { type, payload } = event.data;
-
-			// Find which iframe this came from
+			// Verify message comes from one of our iframes
 			const iframe = Array.from(this.iframes.values()).find(
 				(iframe) => iframe.contentWindow === event.source
 			);
 			if (!iframe) return;
-			const viewportName = iframe.dataset.cvpViewport;
+
+			// Verify origin matches the expected preview origin (same-origin check)
+			if (this.expectedOrigin && event.origin !== this.expectedOrigin) {
+				console.warn(`[cvp] Ignoring message from unexpected origin: ${event.origin}`);
+				return;
+			}
+
+			if (!event.data || event.data.source !== "cvp-picker") return;
+			const { type, payload } = event.data;
+
+			const viewportName = iframe.dataset.cvpViewport ?? "unknown";
 
 			switch (type) {
 				case "cvp:ready":
@@ -283,10 +314,15 @@ export class IframeManager {
 	setConfig(url: string, viewports: ViewportConfig[]) {
 		this.url = url;
 		this.viewports = viewports;
+		// Extract origin for postMessage verification
+		try {
+			this.expectedOrigin = new URL(url).origin;
+		} catch {
+			this.expectedOrigin = "";
+		}
 	}
 
 	onPick(handler: IframeMessageHandler) {
-		// This will be called for any viewport
 		this.viewports.forEach((vp) => this.handlers.set(vp.name, handler));
 	}
 
@@ -340,7 +376,7 @@ export class IframeManager {
 		});
 	}
 
-	private injectPickerScript(iframe: HTMLIFrameElement, viewportName: string) {
+	public injectPickerScript(iframe: HTMLIFrameElement, viewportName: string) {
 		try {
 			const doc = iframe.contentDocument || iframe.contentWindow?.document;
 			if (!doc) return;
@@ -364,13 +400,14 @@ export class IframeManager {
 	activatePicker(viewportName?: string) {
 		this.isPickerActive = true;
 		const targets = viewportName
-			? [this.iframes.get(viewportName)].filter(Boolean)
+			? [this.iframes.get(viewportName)].filter(Boolean) as HTMLIFrameElement[]
 			: Array.from(this.iframes.values());
 
 		for (const iframe of targets) {
+			const vpName = iframe.dataset.cvpViewport ?? "unknown";
 			iframe.contentWindow?.postMessage(
-				{ type: "cvp:activate", payload: { viewportName: iframe.dataset.cvpViewport }, source: "cvp-parent" },
-				"*"
+				{ type: "cvp:activate", payload: { viewportName: vpName }, source: "cvp-parent" },
+				this.expectedOrigin || "*"
 			);
 		}
 	}
@@ -380,15 +417,21 @@ export class IframeManager {
 		for (const iframe of this.iframes.values()) {
 			iframe.contentWindow?.postMessage(
 				{ type: "cvp:deactivate", payload: {}, source: "cvp-parent" },
-				"*"
+				this.expectedOrigin || "*"
 			);
 		}
 	}
 
-	reloadAll() {
-		for (const [name, iframe] of this.iframes.entries()) {
-			iframe.src = iframe.src; // Reload
-			this.injectPickerScript(iframe, name);
+	async reloadAll() {
+		for (const [, iframe] of this.iframes.entries()) {
+			await new Promise<void>((resolve) => {
+				iframe.onload = () => {
+					const vpName = iframe.dataset.cvpViewport ?? "unknown";
+					this.injectPickerScript(iframe, vpName);
+					resolve();
+				};
+				iframe.src = iframe.src;
+			});
 		}
 	}
 
@@ -404,6 +447,7 @@ export class IframeManager {
 	}
 
 	destroy() {
+		this.deactivatePicker(); // Ensure picker is deactivated before cleanup
 		this.clearIframes();
 		if (this.globalMessageHandler) {
 			window.removeEventListener("message", this.globalMessageHandler);
@@ -415,5 +459,4 @@ export class IframeManager {
 	}
 }
 
-// Singleton instance for the extension
-export const iframeManager = new IframeManager();
+// No singleton export — instantiate per component in CanvasPickerCard

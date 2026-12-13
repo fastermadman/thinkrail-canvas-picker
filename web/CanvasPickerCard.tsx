@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useCallback } from "react";
 import { defineWebExtension, strArg, type ToolRenderProps } from "@thinkrail/extension-sdk/web";
-import { Button, IconButton } from "@thinkrail/extension-sdk/ui/button";
+import { Button } from "@thinkrail/extension-sdk/ui/button";
 import { cn } from "@thinkrail/extension-sdk/ui/utils";
-import { RefreshCw, MousePointer2, Send, Copy, Check, X } from "lucide-react";
-import { iframeManager, type ViewportConfig, type PickedElementData } from "./iframe-loader";
+import { RefreshCw, MousePointer2, Copy, Check, X } from "lucide-react";
+import type { ButtonIcon } from "@thinkrail/extension-sdk/ui/button";
+import { IframeManager, type ViewportConfig, type PickedElementData } from "./iframe-loader";
 
 const DEFAULT_VIEWPORTS: ViewportConfig[] = [
 	{ name: "Mobile", width: 375, height: 812 },
@@ -13,71 +14,102 @@ const DEFAULT_VIEWPORTS: ViewportConfig[] = [
 
 const DEFAULT_URL = "http://localhost:4321";
 
+// Type guard for tool result details
+interface CanvasPickerResult {
+	details?: {
+		url: string;
+		viewports: ViewportConfig[];
+	};
+}
+
+function getResultDetails(result: unknown): CanvasPickerResult["details"] {
+	if (result && typeof result === "object" && "details" in result) {
+		const details = (result as Record<string, unknown>).details;
+		if (details && typeof details === "object") {
+			return details as CanvasPickerResult["details"];
+		}
+	}
+	return undefined;
+}
+
+function asButtonIcon(icon: React.ReactElement): ButtonIcon {
+	return icon.type as ButtonIcon;
+}
+
 export function CanvasPickerCard({ args, result, status }: ToolRenderProps) {
 	const [url, setUrl] = useState(strArg(args, "url") || DEFAULT_URL);
+	const resultDetails = getResultDetails(result);
 	const [viewports, setViewports] = useState<ViewportConfig[]>(
-		result?.details?.viewports?.length ? result.details.viewports : DEFAULT_VIEWPORTS
+		resultDetails?.viewports?.length ? resultDetails.viewports : DEFAULT_VIEWPORTS
 	);
-	const [showA4, setShowA4] = useState(result?.details?.viewports?.some((v: ViewportConfig) => v.isPrint) ?? true);
+	const [showA4, setShowA4] = useState(resultDetails?.viewports?.some((v: ViewportConfig) => v.isPrint) ?? true);
 	const [pickedElement, setPickedElement] = useState<PickedElementData | null>(null);
 	const [changeRequest, setChangeRequest] = useState("");
 	const [isLoading, setIsLoading] = useState(false);
 	const [copied, setCopied] = useState(false);
-	const containerRef = useRef<HTMLDivElement>(null);
+
+	// Per-instance IframeManager (not singleton)
+	const iframeManagerRef = useRef<IframeManager | null>(null);
 	const initializedRef = useRef(false);
 
-	// Initialize iframe manager
+	// Initialize iframe manager once
 	useEffect(() => {
-		if (initializedRef.current) return;
-		initializedRef.current = true;
-
-		iframeManager.setContainer(containerRef.current!);
-		iframeManager.setConfig(url, viewports);
-
-		iframeManager.onPick((data) => {
+		iframeManagerRef.current = new IframeManager();
+		iframeManagerRef.current.onPick((data) => {
 			setPickedElement(data);
 			setChangeRequest("");
 		});
-
-		iframeManager.onError((error) => {
+		iframeManagerRef.current.onError((error) => {
 			console.error("Iframe error:", error);
 		});
 
-		iframeManager.loadIframes().catch(console.error);
-
 		return () => {
-			iframeManager.destroy();
-			initializedRef.current = false;
+			iframeManagerRef.current?.destroy();
+			iframeManagerRef.current = null;
 		};
 	}, []);
 
-	// Reload when URL or viewports change
+	// Sync config when URL or viewports change
 	useEffect(() => {
-		if (initializedRef.current) {
-			iframeManager.setConfig(url, viewports);
-			iframeManager.reloadAll();
+		if (!initializedRef.current) return;
+		iframeManagerRef.current?.setConfig(url, viewports);
+	}, [url, viewports]);
+
+	// Handle iframe refs from React rendering
+	const setIframeRef = useCallback((viewportName: string) => (iframe: HTMLIFrameElement | null) => {
+		if (iframe) {
+			iframeManagerRef.current?.injectPickerScript(iframe, viewportName);
 		}
+	}, []);
+
+	// Load iframes on mount and when viewports/config changes
+	useEffect(() => {
+		if (!initializedRef.current) {
+			initializedRef.current = true;
+			iframeManagerRef.current?.setConfig(url, viewports);
+		}
+		// IframeManager will inject scripts via setIframeRef as iframes mount
 	}, [url, viewports, showA4]);
 
-	const handleReload = () => {
+	const handleReload = async () => {
 		setIsLoading(true);
-		iframeManager.reloadAll();
+		await iframeManagerRef.current?.reloadAll();
 		setTimeout(() => setIsLoading(false), 500);
 	};
 
 	const handlePickerToggle = () => {
-		if (iframeManager.getPickerActive()) {
-			iframeManager.deactivatePicker();
+		const manager = iframeManagerRef.current;
+		if (!manager) return;
+		if (manager.getPickerActive()) {
+			manager.deactivatePicker();
 		} else {
-			iframeManager.activatePicker();
+			manager.activatePicker();
 		}
 	};
 
-	const handleSendToAgent = async () => {
+	const handleCopyToClipboard = async () => {
 		if (!pickedElement) return;
-
 		const instruction = formatAgentInstruction(pickedElement, changeRequest);
-
 		try {
 			await navigator.clipboard.writeText(instruction);
 			setCopied(true);
@@ -85,14 +117,6 @@ export function CanvasPickerCard({ args, result, status }: ToolRenderProps) {
 		} catch {
 			// Fallback: user can copy manually
 		}
-	};
-
-	const handleCopyInstruction = async () => {
-		if (!pickedElement) return;
-		const instruction = formatAgentInstruction(pickedElement, changeRequest);
-		await navigator.clipboard.writeText(instruction);
-		setCopied(true);
-		setTimeout(() => setCopied(false), 2000);
 	};
 
 	if (status === "error") {
@@ -103,11 +127,15 @@ export function CanvasPickerCard({ args, result, status }: ToolRenderProps) {
 					<span className="tr-text-body">Failed to load canvas preview</span>
 				</div>
 				<pre className="cvp:p-3 cvp:bg-background-muted cvp:rounded cvp:overflow-auto tr-code-text-small">
-					{strArg(result, "content[0].text") || "Unknown error"}
+					{strArg(result as Record<string, unknown>, "content[0].text") || "Unknown error"}
 				</pre>
 			</div>
 		);
 	}
+
+	const visibleViewports = viewports.filter((vp) => !vp.isPrint || showA4);
+	const manager = iframeManagerRef.current;
+	const isPickerActive = manager?.getPickerActive() ?? false;
 
 	return (
 		<div className="cvp:flex cvp:flex-col cvp:gap-4 cvp:w-full" data-testid="canvas-picker-card">
@@ -134,19 +162,19 @@ export function CanvasPickerCard({ args, result, status }: ToolRenderProps) {
 					<Button
 						variant="outline"
 						size="s"
-						iconLeft={isLoading ? <RefreshCw size={14} className="cvp:animate-spin" /> : <RefreshCw size={14} />}
+						iconLeft={isLoading ? asButtonIcon(<RefreshCw size={14} className="cvp:animate-spin" />) : asButtonIcon(<RefreshCw size={14} />)}
 						onClick={handleReload}
 						disabled={isLoading}
 					>
-						Reload all
+						Genindlæs alle
 					</Button>
 					<Button
-						variant={iframeManager.getPickerActive() ? "primary" : "outline"}
+						variant={isPickerActive ? "primary" : "outline"}
 						size="s"
-						iconLeft={<MousePointer2 size={14} />}
+						iconLeft={asButtonIcon(<MousePointer2 size={14} />)}
 						onClick={handlePickerToggle}
 					>
-						{iframeManager.getPickerActive() ? "Stop picking" : "Pick element"}
+						{isPickerActive ? "Stop picking" : "Pick element"}
 					</Button>
 					<label className="cvp:flex cvp:items-center cvp:gap-1 cvp:cursor-pointer">
 						<input
@@ -160,24 +188,38 @@ export function CanvasPickerCard({ args, result, status }: ToolRenderProps) {
 				</div>
 			</div>
 
-			{/* Viewport iframes */}
+			{/* Viewport iframes — rendered by React, refs passed to IframeManager */}
 			<div
-				ref={containerRef}
 				className="cvp:flex cvp:flex-wrap cvp:gap-4 cvp:justify-center cvp:min-h-[400px] cvp:items-start"
 				style={{ overflow: "auto" }}
 			>
-				{viewports
-					.filter((vp) => !vp.isPrint || showA4)
-					.map((vp) => (
-						<div key={vp.name} className="cvp:flex cvp:flex-col cvp:items-center cvp:gap-2">
-							<span className="tr-text-metadata cvp:text-text-muted cvp:font-medium">
-								{vp.name} ({vp.width}×{vp.height}{vp.isPrint ? "pt" : "px"})
-							</span>
-							<div className="cvp:relative">
-								{/* iframe rendered by iframeManager */}
-							</div>
+				{visibleViewports.map((vp) => (
+					<div key={vp.name} className="cvp:flex cvp:flex-col cvp:items-center cvp:gap-2">
+						<span className="tr-text-metadata cvp:text-text-muted cvp:font-medium">
+							{vp.name} ({vp.width}×{vp.height}{vp.isPrint ? "pt" : "px"})
+						</span>
+						<div className="cvp:relative">
+							<iframe
+								ref={setIframeRef(vp.name)}
+								data-cvp-viewport={vp.name}
+								src={url}
+								width={vp.width}
+								height={vp.height}
+								style={{
+									width: `${vp.width}px`,
+									height: `${vp.height}px`,
+									border: "1px solid var(--cvp-border, #e5e7eb)",
+									borderRadius: "8px",
+									background: "white",
+									flexShrink: 0,
+									boxShadow: "0 4px 6px -1px rgb(0 0 0 / 0.1)",
+								}}
+								sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+								title={`${vp.name} preview`}
+							/>
 						</div>
-					))}
+					</div>
+				))}
 			</div>
 
 			{/* Picked element panel */}
@@ -202,10 +244,10 @@ export function CanvasPickerCard({ args, result, status }: ToolRenderProps) {
 						<Button
 							variant="outline"
 							size="s"
-							iconLeft={copied ? <Check size={14} /> : <Copy size={14} />}
-							onClick={handleCopyInstruction}
+							iconLeft={asButtonIcon(copied ? <Check size={14} /> : <Copy size={14} />)}
+							onClick={handleCopyToClipboard}
 						>
-							{copied ? "Copied" : "Copy instruction"}
+							{copied ? "Copied" : "Copy to clipboard"}
 						</Button>
 					</div>
 
@@ -263,11 +305,11 @@ export function CanvasPickerCard({ args, result, status }: ToolRenderProps) {
 						<Button
 							variant="primary"
 							size="s"
-							iconLeft={<Send size={14} />}
-							onClick={handleSendToAgent}
+							iconLeft={asButtonIcon(<Copy size={14} />)}
+							onClick={handleCopyToClipboard}
 							disabled={!changeRequest.trim()}
 						>
-							Send to agent
+							Copy instruction to clipboard
 						</Button>
 					</div>
 				</div>
@@ -312,7 +354,7 @@ function formatAgentInstruction(element: PickedElementData, changeRequest: strin
 
 // Web extension descriptor
 export default defineWebExtension({
-	name: "thinkrail-canvas-picker",
+	name: "thinkrail-ext-canvas-picker",
 	toolRenderers: {
 		canvas_picker: {
 			renderer: CanvasPickerCard,
@@ -322,7 +364,8 @@ export default defineWebExtension({
 				width: "content",
 				summary: ({ args, result }) => {
 					const url = strArg(args, "url") || "localhost";
-					const count = result?.details?.viewports?.length ?? 3;
+					const resultDetails = getResultDetails(result);
+					const count = resultDetails?.viewports?.length ?? 3;
 					return `Canvas preview: ${url} (${count} viewports)`;
 				},
 			},
