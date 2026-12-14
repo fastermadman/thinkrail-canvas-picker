@@ -43,11 +43,32 @@ function canvasPickerTool(_session: ExtensionSessionServices) {
 					{ name: "A4 Print", width: 794, height: 1123, isPrint: true },
 				];
 
+				// Fetch HTML content server-side to avoid CORS/webview iframe restrictions
+				let html: string | undefined;
+				let fetchError: string | undefined;
+				try {
+					const response = await fetch(url, {
+						headers: {
+							"User-Agent": "Mozilla/5.0 (compatible; ThinkRail Canvas Picker/1.0)",
+							"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+						},
+						redirect: "follow",
+					});
+
+					if (!response.ok) {
+						throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+					}
+
+					html = await response.text();
+				} catch (error) {
+					fetchError = error instanceof Error ? error.message : String(error);
+				}
+
 				return {
 					content: [
 						{
 							type: "text",
-							text: `Canvas preview opened for ${url} with ${viewports.length} viewport(s). Use the "Pick element" toggle to pick elements.`, 
+							text: `Canvas preview opened for ${url} with ${viewports.length} viewport(s). Use the "Pick element" toggle to pick elements.`,
 						},
 					],
 					details: {
@@ -58,6 +79,8 @@ function canvasPickerTool(_session: ExtensionSessionServices) {
 							height: v.height,
 							isPrint: v.isPrint ?? false,
 						})),
+						html,
+						fetchError,
 					},
 				};
 			},

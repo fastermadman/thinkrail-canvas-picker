@@ -3,6 +3,16 @@
  * Framework-agnostic: works with React, Preact, Svelte, Vue, vanilla JS, etc.
  */
 
+const DEBUG_IFRAME = true;
+
+function log(...args: unknown[]) {
+  if (DEBUG_IFRAME) console.log(`[cvp:iframe]`, new Date().toISOString(), ...args);
+}
+
+function logError(...args: unknown[]) {
+  if (DEBUG_IFRAME) console.error(`[cvp:iframe:error]`, new Date().toISOString(), ...args);
+}
+
 export interface ViewportConfig {
 	name: string;
 	width: number;
@@ -20,7 +30,7 @@ export interface PickedElementData {
 
 export type IframeMessageHandler = (data: PickedElementData) => void;
 export type IframeReadyHandler = (viewportName: string) => void;
-export type IframeErrorHandler = (error: string) => void;
+export type IframeErrorHandler = (viewportName: string, error: string) => void;
 
 /**
  * Picker script injected into preview iframes.
@@ -261,9 +271,13 @@ export class IframeManager {
 	private container: HTMLElement | null = null;
 	private isPickerActive = false;
 	private expectedOrigin: string = "";
+	private parentOrigin: string = "";
+	private useSrcdoc = true; // Track if we're using srcdoc (same-origin) or src (cross-origin)
 
 	constructor() {
 		this.setupGlobalMessageListener();
+		// Capture parent origin for srcdoc iframes
+		this.parentOrigin = window.location.origin;
 	}
 
 	private setupGlobalMessageListener() {
@@ -274,9 +288,14 @@ export class IframeManager {
 			);
 			if (!iframe) return;
 
-			// Verify origin matches the expected preview origin (same-origin check)
-			if (this.expectedOrigin && event.origin !== this.expectedOrigin) {
-				console.warn(`[cvp] Ignoring message from unexpected origin: ${event.origin}`);
+			// For srcdoc iframes (same-origin), accept messages from parent origin
+			// For src iframes (cross-origin), verify against expectedOrigin
+			const allowedOrigins = this.useSrcdoc 
+				? [this.parentOrigin, this.expectedOrigin] 
+				: [this.expectedOrigin];
+			
+			if (this.expectedOrigin && !allowedOrigins.includes(event.origin)) {
+				console.warn(`[cvp] Ignoring message from unexpected origin: ${event.origin} (allowed: ${allowedOrigins.join(", ")})`);
 				return;
 			}
 
@@ -300,7 +319,7 @@ export class IframeManager {
 				case "cvp:deactivate":
 					break;
 				case "cvp:error":
-					this.errorHandlers.get(viewportName)?.(payload.message);
+					this.errorHandlers.get(viewportName)?.(viewportName, payload.message);
 					break;
 			}
 		};
@@ -320,6 +339,9 @@ export class IframeManager {
 		} catch {
 			this.expectedOrigin = "";
 		}
+		// We use srcdoc for same-origin rendering
+		this.useSrcdoc = true;
+		this.parentOrigin = window.location.origin;
 	}
 
 	onPick(handler: IframeMessageHandler) {
@@ -354,24 +376,34 @@ export class IframeManager {
 			iframe.style.background = "white";
 			iframe.style.flexShrink = "0";
 			iframe.style.boxShadow = "0 4px 6px -1px rgb(0 0 0 / 0.1)";
-			iframe.src = this.url;
+			// Use srcdoc for same-origin rendering (will be set by parent component)
+			iframe.srcdoc = "";
 			iframe.sandbox = "allow-scripts allow-same-origin allow-forms allow-popups";
 
+			log(`Creating iframe for ${vp.name}`, { viewport: vp.name, width: vp.width, height: vp.height, useSrcdoc: this.useSrcdoc });
+
 			const timeout = setTimeout(() => {
-				reject(new Error(`Iframe ${vp.name} load timeout`));
+				const errorMsg = `Iframe ${vp.name} load timeout after 30s`;
+				logError(errorMsg);
+				this.errorHandlers.get(vp.name)?.(vp.name, errorMsg);
+				reject(new Error(errorMsg));
 			}, 30000);
 
 			iframe.onload = () => {
 				clearTimeout(timeout);
+				log(`Iframe ${vp.name} onload fired`, { readyState: iframe.contentDocument?.readyState });
 				this.injectPickerScript(iframe, vp.name);
 				this.iframes.set(vp.name, iframe);
 				if (this.container) this.container.appendChild(iframe);
 				resolve(iframe);
 			};
 
-			iframe.onerror = () => {
+			iframe.onerror = (event) => {
 				clearTimeout(timeout);
-				reject(new Error(`Iframe ${vp.name} failed to load`));
+				const errorMsg = `Iframe ${vp.name} failed to load`;
+				logError(`Iframe ${vp.name} onerror fired`, { event });
+				this.errorHandlers.get(vp.name)?.(vp.name, errorMsg);
+				reject(new Error(errorMsg));
 			};
 		});
 	}
@@ -379,7 +411,10 @@ export class IframeManager {
 	public injectPickerScript(iframe: HTMLIFrameElement, viewportName: string) {
 		try {
 			const doc = iframe.contentDocument || iframe.contentWindow?.document;
-			if (!doc) return;
+			if (!doc) {
+				logError(`Cannot inject picker script into ${viewportName}: no document`);
+				return;
+			}
 
 			// Wait for document to be ready
 			const inject = () => {
@@ -387,13 +422,14 @@ export class IframeManager {
 					const script = doc.createElement("script");
 					script.textContent = PICKER_SCRIPT;
 					(doc.head || doc.documentElement).appendChild(script);
+					log(`Picker script injected into ${viewportName}`);
 				} else {
 					doc.addEventListener("DOMContentLoaded", inject, { once: true });
 				}
 			};
 			inject();
 		} catch (e) {
-			console.warn(`Failed to inject picker script into ${viewportName}:`, e);
+			logError(`Failed to inject picker script into ${viewportName}:`, e);
 		}
 	}
 
@@ -407,7 +443,7 @@ export class IframeManager {
 			const vpName = iframe.dataset.cvpViewport ?? "unknown";
 			iframe.contentWindow?.postMessage(
 				{ type: "cvp:activate", payload: { viewportName: vpName }, source: "cvp-parent" },
-				this.expectedOrigin || "*"
+				this.useSrcdoc ? this.parentOrigin : (this.expectedOrigin || "*")
 			);
 		}
 	}
@@ -417,20 +453,22 @@ export class IframeManager {
 		for (const iframe of this.iframes.values()) {
 			iframe.contentWindow?.postMessage(
 				{ type: "cvp:deactivate", payload: {}, source: "cvp-parent" },
-				this.expectedOrigin || "*"
+				this.useSrcdoc ? this.parentOrigin : (this.expectedOrigin || "*")
 			);
 		}
 	}
 
 	async reloadAll() {
-		for (const [, iframe] of this.iframes.entries()) {
+		for (const [vpName, iframe] of this.iframes.entries()) {
 			await new Promise<void>((resolve) => {
 				iframe.onload = () => {
-					const vpName = iframe.dataset.cvpViewport ?? "unknown";
 					this.injectPickerScript(iframe, vpName);
 					resolve();
 				};
-				iframe.src = iframe.src;
+				// For srcdoc iframes, we need to re-trigger load by setting srcdoc again
+				// The parent component manages srcdoc content, so we just re-inject script
+				this.injectPickerScript(iframe, vpName);
+				resolve();
 			});
 		}
 	}
