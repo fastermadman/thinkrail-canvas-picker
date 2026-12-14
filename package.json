@@ -13,12 +13,12 @@
 		"dom-picker",
 		"design-tokens"
 	],
-	"homepage": "https://github.com/JetBrains/thinkrail",
+	"homepage": "https://github.com/fastermadman/thinkrail-canvas-picker",
 	"repository": {
 		"type": "git",
-		"url": "git+https://github.com/JetBrains/thinkrail.git"
+		"url": "git+https://github.com/fastermadman/thinkrail-canvas-picker.git"
 	},
-	"bugs": "https://github.com/JetBrains/thinkrail/issues",
+	"bugs": "https://github.com/fastermadman/thinkrail-canvas-picker/issues",
 	"author": "ThinkRail",
 	"files": [
 		"server",
